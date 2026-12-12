@@ -56,6 +56,32 @@ class WorkflowTests(unittest.TestCase):
         self.store.put("settings", self.cfg)
         self.engine = Engine(self.store)
 
+    def test_repeated_read_only_discovery_keeps_first_seen_without_application(self):
+        first, repeated = 1_700_000_000, 1_700_086_400
+        with patch.object(platforms, "discover", return_value=[JOB]), patch.object(
+            platforms, "greet"
+        ) as greet, patch.object(platforms, "send_resume") as send:
+            with patch("desk.storage.now", return_value=first):
+                self.engine.run("只读复查", "boss")
+            saved, = self.store.rows("SELECT id,first_seen,seen FROM jobs")
+            self.assertEqual((saved["first_seen"], saved["seen"]), (first, first))
+
+            reopened = Store(self.temp.name)
+            engine = Engine(reopened)
+            with patch("desk.storage.now", return_value=repeated):
+                engine.run("只读复查", "boss")
+            self.assertEqual(reopened.rows("SELECT id,first_seen,seen FROM jobs"), [
+                {"id": saved["id"], "first_seen": first, "seen": repeated}
+            ])
+            handler = DeskHandler.__new__(DeskHandler)
+            handler.server = SimpleNamespace(store=reopened, engine=engine)
+            state = handler.state()
+            self.assertEqual([(j["id"], j["first_seen"]) for j in state["jobs"]], [(saved["id"], first)])
+            self.assertEqual(state["actions"], [])
+            self.assertEqual(state["contacted"], 0)
+            greet.assert_not_called()
+            send.assert_not_called()
+
     def test_discover_greet_invite_original_file_and_notify_once(self):
         with patch.object(platforms, "discover", return_value=[JOB]), patch.object(
             platforms, "greet", return_value="hr-1"
