@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,22 @@ def message(exc):
     if (type(exc) is ValueError or isinstance(exc, (platforms.NeedsSetup, sources.SourceHTTPError, sources.RedirectLimit))) and len(str(exc)) < 190:
         return str(exc)
     return f"调用失败（{type(exc).__name__}），请检查连接、登录状态或配置"
+
+
+def listing_problem(job):
+    """Verify a saved platform identity without opening a page or transmitting a CV."""
+    if job.get("source") not in platforms.PLATFORMS:
+        return "未授权的会话来源"
+    url = job.get("url")
+    if (not isinstance(url, str) or any(ch.isspace() for ch in url)
+            or platforms.listing_identity(url) != (job["source"], job.get("external_id"))
+            or job.get("id") != job_id(job)):
+        return "岗位原链接与来源或编号不一致"
+    if not job.get("active", True) or any(marker in job["title"] for marker in platforms.CLOSED):
+        return "岗位已失效"
+    if job.get("partial") or job.get("indexed"):
+        return "岗位详情待补齐"
+    return None
 
 
 def email_notice(cfg, subject, body):
@@ -132,14 +149,16 @@ class Engine:
             return
         aid = digest(job["id"], kind, identity)
         with self.store.db() as db:
-            previous = db.execute("SELECT state FROM actions WHERE id=?", (aid,)).fetchone()
-            if previous and previous["state"] != "待处理":
-                return
-            db.execute(
+            # Claim and deduplicate in the same write, including across two processes.
+            changed = db.execute(
                 """INSERT INTO actions VALUES(?,?,?,'执行中','',?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET state='执行中',updated=excluded.updated""",
+                ON CONFLICT(id) DO UPDATE SET state='执行中',updated=excluded.updated
+                WHERE actions.state='待处理' AND actions.thread IS excluded.thread
+                    AND actions.resume IS excluded.resume""",
                 (aid, job["id"], kind, thread, resume, now(), now()),
             )
+            if not changed.rowcount:
+                return
         try:
             receipt = perform()
             state, detail = "已完成", str(receipt)
@@ -171,6 +190,10 @@ class Engine:
                 return
             job = self.store.rows("SELECT * FROM jobs WHERE id=?", (a["job"],))[0]
             if job["source"] not in cfg["platforms"] or job["source"] in self.store.get("verification_pending", {}):
+                continue
+            problem = listing_problem(job)
+            if problem:
+                report("会话 · " + job["company"], 0, problem)
                 continue
             try:
                 for eid, event in platforms.incoming(self.store.root, job, a["thread"]):
@@ -209,7 +232,25 @@ class Engine:
                     continue
 
                 def send():
-                    original = self.store.rows("SELECT name,body FROM resumes WHERE id=?", (a["resume"],))[0]
+                    current = self.store.settings()
+                    if (not current["resume_auto"] or job["source"] not in current["platforms"]
+                            or not regions.includes(current, job["source"])
+                            or job["source"] in self.store.get("verification_pending", {})):
+                        raise platforms.NeedsSetup("发送授权已变化，请复核来源设置")
+                    problem = listing_problem(job)
+                    if problem:
+                        raise platforms.NeedsSetup(problem)
+                    if not a["thread"] or not self.store.rows(
+                        """SELECT 1 FROM actions WHERE job=? AND thread=? AND resume=?
+                           AND kind='打招呼' AND state='已完成'""",
+                        (job["id"], a["thread"], a["resume"]),
+                    ):
+                        raise platforms.NeedsSetup("缺少同一岗位、会话与简历版本的联系回执")
+                    originals = self.store.rows("SELECT name,body FROM resumes WHERE id=?", (a["resume"],))
+                    if (not originals or not originals[0]["body"]
+                            or hashlib.sha256(originals[0]["body"]).hexdigest() != a["resume"]):
+                        raise platforms.NeedsSetup("原简历附件缺失或摘要不符")
+                    original = originals[0]
                     return platforms.send_resume(self.store.root, job, a["thread"], original)
 
                 self.action(job, "发送简历", a["thread"], a["resume"], a["thread"], send)
@@ -591,6 +632,16 @@ class Engine:
             rating["materials"] = sources.prep_note(job["description"])
         return rating
 
+    @staticmethod
+    def assessment_reason(cfg, job, rating):
+        return (
+            "partial" if job.get("partial") else
+            "preferences" if not rating["pref_match"] else
+            "ineligible" if not rating["eligible"] else
+            "below_threshold" if rating["score"] < cfg["threshold"] else
+            "qualified"
+        )
+
     def refresh_rankings(self):
         """Update saved scores for the active resume without visiting sources or triggering actions."""
         with self.config_lock:
@@ -637,6 +688,11 @@ class Engine:
             db.execute(
                 "UPDATE jobs SET rating=?,fingerprint=? WHERE id=?",
                 (json.dumps(rating, ensure_ascii=False), fingerprint, job["id"]),
+            )
+            reason = self.assessment_reason(cfg, job, rating)
+            self.store.record_assessment(
+                db, job["id"], job["source"], rating, fingerprint,
+                (profile["id"], cfg["threshold"], reason), now(),
             )
 
     def import_cards(self, text):
@@ -716,7 +772,8 @@ class Engine:
                     except Exception as exc:
                         report(job["company"] + " · " + job["title"], 0, message(exc))
             self.apply_preferences(rating, cfg, job, context)
-            self.store.upsert(job, rating, fp)
+            reason = self.assessment_reason(cfg, job, rating)
+            self.store.upsert(job, rating, fp, assessment=(profile["id"], cfg["threshold"], reason))
             if previous is None:
                 added.add(jid)
             elif jid not in added and (
@@ -729,7 +786,7 @@ class Engine:
             ):
                 updated.add(jid)
             evaluated += int(not job.get("partial"))
-            if job.get("partial") or not pref_match or not rating["eligible"] or rating["score"] < cfg["threshold"]:
+            if reason != "qualified":
                 continue
             qualified.add(jid)
             job = {**job, "id": jid}
@@ -753,6 +810,10 @@ class Engine:
                     or job["source"] not in cfg["platforms"]
                     or job["source"] in self.store.get("verification_pending", {})):
                 continue
+            problem = listing_problem(job)
+            if problem:
+                report(job["company"] + " · " + job["title"], 0, problem)
+                continue
             local_midnight = int(time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)))
             total = self.store.rows(
                 """SELECT COUNT(*) AS n FROM actions WHERE kind='打招呼' AND state IN
@@ -767,13 +828,24 @@ class Engine:
             greeting = (
                 f'您好，我对贵公司的{job["title"]}岗位感兴趣。我的相关经历是：{proof}。期待和您进一步交流。'
             )
+            def greet():
+                current = self.store.settings()
+                if (not current["outreach"] or job["source"] not in current["platforms"]
+                        or not regions.includes(current, job["source"])
+                        or job["source"] in self.store.get("verification_pending", {})
+                        or self.store.get("resume") != profile["id"]
+                        or rating_context(current, profile["id"]) != context
+                        or rating["score"] < current["threshold"]):
+                    raise platforms.NeedsSetup("联系授权、匹配条件或简历版本已变化")
+                return platforms.greet(self.store.root, job, greeting)
+
             self.action(
                 job,
                 "打招呼",
                 "once",
                 profile["id"],
                 "",
-                lambda: platforms.greet(self.store.root, job, greeting),
+                greet,
             )
         return dict(
             evaluated=evaluated,

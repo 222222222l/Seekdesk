@@ -769,12 +769,32 @@ def thread_id(page):
     return ""
 
 
-def open_chat(ctx, job, existing):
+def check_live_listing(page, job, *, reading):
+    if listing_identity(page.url) != (job["source"], job["external_id"]):
+        raise NeedsSetup("官网已跳转至其他岗位，请重新核对原链接")
+    if reading:
+        return
+    # A closed recommendation is not evidence that the current posting has closed.
+    for node in page.locator(".job-status, .job-state, .job-banner .status, [data-job-status]").all():
+        if not node.is_visible() or node.evaluate(
+            "el => !!el.closest('aside, .job-recommend, .recommend-list, [data-recommendations]')"
+        ):
+            continue
+        state = (node.get_attribute("data-job-status") or "").strip().lower()
+        label = node.inner_text()
+        if state in {"closed", "expired", "offline"} or any(
+            word in label or word in state for word in (*CLOSED, "停止招聘", "暂停招聘", "招聘已结束")
+        ):
+            raise NeedsSetup("官网岗位已失效，请重新核对后再联系")
+
+
+def open_chat(ctx, job, existing, *, reading=False):
     site = PLATFORMS[job["source"]]
     page = ctx.new_page()
     visit(page, job["url"], site)
     if page_state(page):
         raise VerificationRequired(reason="已保存的账号需要登录或验证，此平台的自动访问已暂停")
+    check_live_listing(page, job, reading=reading)
     page.locator(site["jd"]).first.wait_for(timeout=8000)
     title = text_of(page, JOB_TITLE)
     company = text_of(page, site["company"])
@@ -786,6 +806,7 @@ def open_chat(ctx, job, existing):
     if not control:
         raise NeedsSetup("当前页面没有可识别的沟通入口，请核对登录状态")
     target = control.get_attribute("href") or ""
+    check_live_listing(page, job, reading=reading)
     control.click()
     page.wait_for_timeout(1000)
     editor = None
@@ -856,7 +877,7 @@ def greet(root, job, greeting):
 
 def incoming(root, job, ident):
     with session(root, job["source"], require_profile=True) as ctx:
-        page, _, _ = open_chat(ctx, job, ident)
+        page, _, _ = open_chat(ctx, job, ident, reading=True)
         events = []
         for node in page.locator(INCOMING).all():
             msg = node.inner_text().strip()

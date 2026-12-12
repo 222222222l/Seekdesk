@@ -90,10 +90,27 @@ class Store:
                     id TEXT PRIMARY KEY, source TEXT, external_id TEXT, company TEXT, title TEXT, url TEXT,
                     location TEXT, description TEXT, first_seen INTEGER, seen INTEGER,
                     rating TEXT, fingerprint TEXT, active INTEGER DEFAULT 1);
-                CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, start INTEGER, end INTEGER,
-                    status TEXT, reports TEXT, reason TEXT);
                 CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, job TEXT, kind TEXT, state TEXT,
                     detail TEXT, thread TEXT, resume TEXT, created INTEGER, updated INTEGER);
+                CREATE TABLE IF NOT EXISTS job_events(
+                    seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                    resume_id TEXT, at INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS job_history ON job_events(job_id,kind,seq);
+                CREATE TRIGGER IF NOT EXISTS job_action_insert AFTER INSERT ON actions BEGIN
+                    INSERT INTO job_events(job_id,source_id,resume_id,at,kind,payload)
+                    SELECT NEW.job,source,NEW.resume,NEW.updated,'action',
+                        json_object('id',NEW.id,'kind',NEW.kind,'state',NEW.state)
+                    FROM jobs WHERE id=NEW.job;
+                END;
+                CREATE TRIGGER IF NOT EXISTS job_action_transition AFTER UPDATE OF state ON actions
+                WHEN OLD.state IS NOT NEW.state BEGIN
+                    INSERT INTO job_events(job_id,source_id,resume_id,at,kind,payload)
+                    SELECT NEW.job,source,NEW.resume,NEW.updated,'action',
+                        json_object('id',NEW.id,'kind',NEW.kind,'state',NEW.state)
+                    FROM jobs WHERE id=NEW.job;
+                END;
+                CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, start INTEGER, end INTEGER,
+                    status TEXT, reports TEXT, reason TEXT);
                 CREATE INDEX IF NOT EXISTS action_thread ON actions(thread);
                 CREATE TABLE IF NOT EXISTS notice_receipts(action_id TEXT, channel TEXT, receipt TEXT,
                     PRIMARY KEY(action_id,channel));
@@ -178,17 +195,49 @@ class Store:
             db.execute("INSERT OR REPLACE INTO kv VALUES('resume',?)", (json.dumps(rid),))
         return rid
 
-    def upsert(self, item, rating, fingerprint):
+    def job_events(self, jid, after=0):
+        """Replay local decision metadata only. Never dispatch an action from history."""
+        rows = self.rows(
+            "SELECT * FROM job_events WHERE job_id=? AND seq>? ORDER BY seq", (jid, after)
+        )
+        for row in rows:
+            row["payload"] = json.loads(row["payload"])
+        return rows
+
+    def upsert(self, item, rating, fingerprint, *, assessment=None):
         jid = job_id(item)
         values = [
             item.get(k, "")
             for k in ("source", "external_id", "company", "title", "url", "location", "description")
         ]
-        self.execute(
-            """INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)
-            ON CONFLICT(id) DO UPDATE SET company=excluded.company,title=excluded.title,url=excluded.url,
-            location=excluded.location,description=excluded.description,seen=excluded.seen,
-            rating=excluded.rating,fingerprint=excluded.fingerprint,active=1""",
-            (jid, *values, now(), now(), json.dumps(rating, ensure_ascii=False), fingerprint),
-        )
+        seen = now()
+        with self.db() as db:
+            db.execute(
+                """INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)
+                ON CONFLICT(id) DO UPDATE SET company=excluded.company,title=excluded.title,url=excluded.url,
+                location=excluded.location,description=excluded.description,seen=excluded.seen,
+                rating=excluded.rating,fingerprint=excluded.fingerprint,active=1""",
+                (jid, *values, seen, seen, json.dumps(rating, ensure_ascii=False), fingerprint),
+            )
+            if assessment is not None:
+                self.record_assessment(db, jid, item["source"], rating, fingerprint, assessment, seen)
         return jid
+
+    @staticmethod
+    def record_assessment(db, jid, source, rating, fingerprint, assessment, seen):
+        # Both callers hold the write lock. Compare the latest decision,
+        # not the entire history: A -> B -> A is a real change of state.
+        resume, threshold, reason = assessment
+        payload = json.dumps(dict(
+            version=1, fingerprint=fingerprint, threshold=threshold,
+            score=rating["score"], reason=reason,
+        ), sort_keys=True)
+        db.execute(
+            """INSERT INTO job_events(job_id,source_id,resume_id,at,kind,payload)
+            SELECT ?,?,?,?,'assessment',? WHERE NOT EXISTS (
+              SELECT 1 FROM (SELECT source_id,resume_id,payload FROM job_events
+                WHERE job_id=? AND kind='assessment' ORDER BY seq DESC LIMIT 1)
+              WHERE source_id=? AND resume_id IS ? AND payload=?
+            )""",
+            (jid, source, resume, seen, payload, jid, source, resume, payload),
+        )

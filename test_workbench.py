@@ -38,6 +38,51 @@ JOB = sources.item(
 
 class WorkflowTests(unittest.TestCase):
 
+    def test_job_events_deduplicate_and_replay_without_private_content(self):
+        rating = {"score": 81, "evidence": "PRIVATE", "materials": PROFILE}
+        for _ in range(100):
+            jid = self.store.upsert(JOB, rating, "fp", assessment=("r1", 80, "qualified"))
+        reopened = Store(self.temp.name)
+        first, = reopened.job_events(jid)
+        self.assertEqual((first["source_id"], first["resume_id"]), ("boss", "r1"))
+        self.assertNotIn("PRIVATE", json.dumps(first))
+        self.assertNotIn(PROFILE, json.dumps(first, ensure_ascii=False))
+        reopened.upsert(JOB, rating, "fp", assessment=("r2", 90, "below_threshold"))
+        reopened.upsert(JOB, rating, "fp", assessment=("r1", 80, "qualified"))
+        self.assertEqual([row["payload"]["reason"] for row in self.store.job_events(jid, first["seq"])],
+                         ["below_threshold", "qualified"])
+        self.assertEqual(self.store.rows("SELECT * FROM actions"), [])
+        self.store.execute("INSERT INTO actions VALUES('a',?,'打招呼','执行中','PRIVATE','','r1',1,1)", (jid,))
+        for _ in range(2):
+            self.store.execute("UPDATE actions SET state='待核对',updated=2 WHERE id='a'")
+        events = reopened.job_events(jid)
+        self.assertEqual([r["payload"]["state"] for r in events if r["kind"] == "action"],
+                         ["执行中", "待核对"])
+        self.assertNotIn("PRIVATE", json.dumps(events))
+        self.assertEqual(len(self.store.rows("SELECT * FROM actions")), 1)
+
+    def test_rerank_records_new_resume_without_reopening_or_contacting(self):
+        jid = self.store.upsert(JOB, {"score": 70, "mode": "listing"}, "fp",
+                                assessment=(self.rid, 75, "partial"))
+        self.store.execute("UPDATE jobs SET active=0,seen=1 WHERE id=?", (jid,))
+        rid = self.store.save_resume("other.txt", b"other", "PRIVATE")
+        for _ in range(2):
+            self.engine.refresh_rankings()
+        events = self.store.job_events(jid)
+        self.assertEqual([e["resume_id"] for e in events], [self.rid, rid])
+        self.assertEqual(events[-1]["payload"]["reason"], "partial")
+        self.assertNotIn("PRIVATE", json.dumps(events))
+        self.assertEqual(self.store.rows("SELECT active,seen FROM jobs"), [{"active": 0, "seen": 1}])
+        self.assertFalse(self.store.rows("SELECT id FROM actions"))
+
+    def test_event_failure_rolls_back_job(self):
+        import sqlite3
+        self.store.execute("""CREATE TRIGGER fail_event BEFORE INSERT ON job_events
+                            BEGIN SELECT RAISE(ABORT,'no event'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.upsert(JOB, {"score": 0}, "fp", assessment=("r", 80, "partial"))
+        self.assertFalse(self.store.rows("SELECT * FROM jobs"))
+
     def test_index_only_patrol_and_manual_import_never_open_platform(self):
         cfg = {**self.cfg, "platforms": [], "platform_indexes": ["51job"], "employer_indexes": [], "source_regions": ["domestic"]}
         self.store.put("settings", cfg)
@@ -271,6 +316,73 @@ class WorkflowTests(unittest.TestCase):
         }
         self.store.put("settings", self.cfg)
         self.engine = Engine(self.store)
+
+    def test_contact_requires_matching_official_listing_and_current_authorization(self):
+        variants = [
+            {**JOB, "url": "https://www.zhipin.com/job_detail/wrong.html"},
+            {**JOB, "url": "https://example.org/job_detail/abc.html"},
+            {**JOB, "title": JOB["title"] + "（职位已过期）"},
+        ]
+        with patch.object(platforms, "greet") as greet:
+            for job in variants:
+                self.engine.evaluate(self.cfg, self.store.profile(full=True), [job], lambda *args: None)
+            self.assertFalse(self.store.rows("SELECT * FROM actions"))
+            self.store.put("settings", {**self.cfg, "outreach": False})
+            self.engine.evaluate(self.cfg, self.store.profile(full=True), [JOB], self.fail)
+            greet.assert_not_called()
+            self.assertEqual(self.store.rows("SELECT state FROM actions"), [{"state": "待处理"}])
+
+    def test_resume_verifies_original_bytes_thread_and_active_job_before_send(self):
+        jid = self.store.upsert(JOB, {"score": 90}, "fp")
+        for action, kind in [("hi", "打招呼"), ("invite", "简历邀请")]:
+            self.store.execute("INSERT INTO actions VALUES(?,?,?,'已完成','','chat',?,1,1)",
+                               (action, jid, kind, self.rid))
+        with patch.object(platforms, "send_resume", return_value="chat") as send, patch.object(
+            platforms, "incoming", return_value=[]
+        ), patch("desk.engine.email_notice", return_value="test"):
+            for sql, expected in [
+                ("UPDATE jobs SET active=0", "已失效"),
+                ("UPDATE jobs SET active=1,url='https://example.org/'", "原链接"),
+                ("UPDATE actions SET thread='different' WHERE id='hi'", "会话"),
+                ("UPDATE resumes SET body=X'0102'", "摘要"),
+            ]:
+                if "thread=" in sql:
+                    self.store.execute("UPDATE jobs SET url=?", (JOB["url"],))
+                if "resumes SET" in sql:
+                    self.store.execute("UPDATE actions SET thread='chat' WHERE id='hi'")
+                self.store.execute(sql)
+                self.engine.inbox(self.cfg, lambda *args: None)
+                action, = self.store.rows("SELECT state,detail FROM actions WHERE kind='发送简历'")
+                self.assertEqual(action["state"], "待处理")
+                self.assertIn(expected, action["detail"])
+                send.assert_not_called()
+            self.store.execute("UPDATE resumes SET body=?", (PROFILE.encode(),))
+            self.engine.inbox(self.cfg, self.fail)
+            self.engine.inbox(self.cfg, self.fail)
+            send.assert_called_once()
+
+    def test_concurrent_claim_and_pending_retry_do_not_change_the_authorized_attachment(self):
+        jid = self.store.upsert(JOB, {"score": 90}, "fp")
+        job = {**JOB, "id": jid}
+        calls = []
+        def perform():
+            calls.append(1)
+            raise platforms.NeedsSetup("待核实")
+        self.engine.action(job, "发送简历", "chat", self.rid, "chat", perform)
+        self.engine.action(job, "发送简历", "chat", "other", "chat", perform)
+        self.assertEqual(len(calls), 1)
+        start = threading.Barrier(6)
+        def attempt():
+            start.wait(timeout=5)
+            self.engine.action(job, "发送简历", "chat", self.rid, "chat", lambda: calls.append(2))
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(6) as pool:
+            futures = [pool.submit(attempt) for _ in range(6)]
+            for future in futures:
+                future.result()
+        self.assertEqual(calls, [1, 2])
+        self.assertEqual([x["payload"]["state"] for x in self.store.job_events(jid)],
+                         ["执行中", "待处理", "执行中", "已完成"])
 
     def test_discover_greet_invite_original_file_and_notify_once(self):
         with patch.object(platforms, "discover", return_value=[JOB]), patch.object(
@@ -1422,9 +1534,35 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual([job["external_id"] for job in jobs], ["/job/123.shtml"])
         self.assertTrue(jobs[0]["partial"])
 
+    def test_changed_live_listing_never_opens_chat_for_greeting_or_resume(self):
+        reached = []
+        variants = [
+            ('<span class="job-status">该岗位已下线</span>', "", "已失效"),
+            ('<span data-job-status="expired">已过期</span>', "", "已失效"),
+            ("", "history.replaceState({}, '', '/job_detail/replaced.html')", "其他岗位"),
+            ('<span class="job-state">招聘中</span>',
+             "document.querySelector('.job-state').innerText='停止招聘'", "已失效"),
+        ]
+        for badge, script, reason in variants:
+            with self.subTest(badge=badge, script=script), self.browser.new_context() as ctx:
+                def intercept(route):
+                    if "/chat?" in route.request.url:
+                        reached.append(route.request.url)
+                    route.fulfill(content_type="text/html; charset=utf-8", body=(
+                        '<h1>数据分析师</h1><div class="company-info"><b class="name">测试企业</b></div>'
+                        + badge + '<div class="job-sec-text">' + JD + '</div>'
+                        + '<a href="/chat?chatId=hr-1">继续沟通</a><script>' + script + '</script>'
+                    ))
+                ctx.route("**/*", intercept)
+                for thread in [None, "chatId:hr-1"]:
+                    with self.assertRaisesRegex(platforms.NeedsSetup, reason):
+                        platforms.open_chat(ctx, JOB, thread)
+        self.assertEqual(reached, [])
+
     def test_platform_controls_and_conversation_binding(self):
         details = (
-            '<h1>数据分析师</h1><div class="job-sec-text">'
+            '<h1>数据分析师</h1><span class="job-status" hidden>已下线</span>'
+            '<aside><span class="job-status">已下线</span></aside><div class="job-sec-text">'
             + JD
             + '</div><div class="company-info"><b class="name">测试企业</b></div><a href="/chat?chatId=hr-1">继续沟通</a>'
         )
@@ -1468,7 +1606,12 @@ class BrowserTests(unittest.TestCase):
         with patch.object(platforms, "session", local_session):
             ident = platforms.greet(None, job, "您好，我使用 SQL 分析订单。")
             self.assertEqual("chatId:hr-1", ident)
+            current = details
+            details += '<span data-job-status="closed">已下线</span>'
             self.assertEqual([("e1", "resume_request")], platforms.incoming(None, job, ident))
+            with self.assertRaisesRegex(platforms.NeedsSetup, "已失效"):
+                platforms.send_resume(None, job, ident, {"name": "cv.txt", "body": b"synthetic"})
+            details = current
             self.assertEqual(
                 ident,
                 platforms.send_resume(None, job, ident, {"name": "cv.txt", "body": b"synthetic resume"}),
